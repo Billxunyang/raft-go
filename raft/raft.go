@@ -1,223 +1,204 @@
 package raft
 
 import (
-	"encoding/json"
-	"fmt"
 	"math/rand"
+	"sync"
 	"time"
 )
 
-type NodeStat int
-
-// 节点的三个状态
 const (
-	Flower NodeStat = iota
-	Candidate
-	Leader
+	nodeStatInit nodeState = iota
+	nodeStatFlower
+	nodeStatCandidate
+	nodeStatLeader
 )
 
-// Persistent state on all servers:
-// (Updated on stable storage before responding to RPCs)
-// currentTerm latest term server has seen (initialized to 0
-// on first boot, increases monotonically)
-// votedFor candidateId that received vote in current
-// term (or null if none)
-// log[] log entries; each entry contains command
-// for state machine, and term when entry
-// was received by leader (first index is 1)
-// Volatile state on all servers:
-// commitIndex index of highest log entry known to be
-// committed (initialized to 0, increases
-// monotonically)
-// lastApplied index of highest log entry applied to state
-// machine (initialized to 0, increases
-// monotonically)
-// Volatile state on leaders:
-// (Reinitialized after election)
-// nextIndex[] for each server, index of the next log entry
-// to send to that server (initialized to leader
-// last log index + 1)
-// matchIndex[] for each server, index of highest log entry
-// known to be replicated on server
-// (initialized to 0, increases monotonically)
-type Raft struct {
-	// 服务器当前任期（在服务器首次启动初始化为0，单调递增）
-	currentTerm int
-	// 投票投给了谁
-	votedFor int
-	// 日志条目；每个条目包含了用于状态机的命令，以及领导人接收到该条目时的任期（初始索引为1）
-	log []logEntry
+type nodeState int
 
-	//容易丢失的状态
-	// 已知已提交的最高的日志条目的索引（初始值为0，单调递增）
-	commitIndex int
-	// 已经被应用到状态机的最高的日志条目的索引（初始值为0，单调递增） 所谓状态机就是执行这些个日志命令的机器
-	lastApplied int
+// RPC 消息接口
+type RPC interface {
+	// AppendEntries 复制日志或心跳
+	AppendEntries(req AppendEntriesReq) (reply AppendEntriesReply)
+	// RequestVote 发起投票
+	RequestVote(req VoteReq) (reply VoteReply)
+}
 
-	//leader上的维护的状态
-	// 对于每一台服务器，发送到该服务器的下一个日志条目的索引（初始值为领导人最后的日志条目的索引+1）
-	// 这个数组索引下表表示的时对应的第几台服务器 值是logIndex
-	nextIndex []int
-	// 对于每一台服务器，已知的已经复制到该服务器的最高日志条目的索引（初始值为0，单调递增）
-	matchIndex    []int
-	electionTimer *time.Timer
-	// 标记下自己
-	id      int
-	peerIds []int
-	//
-	raftStat NodeStat
-	peerNode map[int]*Raft
+type AppendEntriesReq struct {
+	term         int
+	leaderId     int
+	preLogIndex  int
+	preLogTerm   int
+	entrirs      []logEntry
+	LeaderCommit int
+}
+
+type AppendEntriesReply struct {
+	term    int
+	success bool
 }
 
 type logEntry struct {
-	Command interface{}
+	command interface{}
 	term    int
-	index   int
 }
 
-// Invoked by candidates to gather votes (§5.2).
-// Arguments:
-// term candidate’s term
-// candidateId candidate requesting vote
-// lastLogIndex index of candidate’s last log entry (§5.4)
-// lastLogTerm term of candidate’s last log entry (§5.4)
-// Results:
-// term currentTerm, for candidate to update itself
-// voteGranted true means candidate received vote
-// Receiver implementation:
-// 1. Reply false if term < currentTerm (§5.1)
-// 2. If votedFor is null or candidateId, and candidate’s log is at
-// least as up-to-date as receiver’s log, grant vote (§5.2, §5.4)
-// VoteReq candidate 向 flower 发送投票请求
 type VoteReq struct {
-	// 发送当前的任期
-	term int
-	// 候选人id
-	candidateId int
-	// 本地最后一条日志的索引
+	term         int
+	candidateId  int
 	lastLogIndex int
-	// 本地最后一条日志的任期
-	lastLogTerm int
+	lastLogTerm  int
 }
 
-// VoteReply 响应投票
 type VoteReply struct {
 	term        int
 	voteGranted bool
 }
 
-func testElect() {
-	raftNodes := make([]*Raft, 0)
-	for i := 0; i < 5; i++ {
-		node := &Raft{
-			id:            i,
-			electionTimer: getElectTimer(),
-		}
-		raftNodes = append(raftNodes, node)
-	}
-	for _, node := range raftNodes {
-		node.startElectTimer()
-	}
+// Persister 持久化器接口
+type Persister interface {
+	// ReadRaftState 读取Raft持久化状态
+	ReadRaftState() []byte
+
+	// SaveRaftState 保存Raft持久化状态
+	SaveRaftState([]byte)
+
+	// RaftStateSize 获取Raft状态的大小
+	RaftStateSize() int
 }
 
-func getElectTimer() *time.Timer {
-	// 创建新的随机数生成器
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-
-	// 生成150-300ms的随机超时
-	randomMs := r.Intn(151) + 150 // 150-300
-	timeout := time.Duration(randomMs) * time.Millisecond
-
-	fmt.Printf("生成的超时时间: %v\n", timeout)
-	return time.NewTimer(timeout)
-
+// DefaultPersister 默认的内存持久化器实现
+type DefaultPersister struct {
+	mu    sync.Mutex
+	state []byte // 存储序列化的 Raft 状态
 }
 
-func (r *Raft) startElectTimer() {
-	r.electionTimer = getElectTimer()
-	go func() {
-		<-r.electionTimer.C
-		r.handlerElectTimeout()
-	}()
+// ReadRaftState 实现 Persister 接口
+func (dp *DefaultPersister) ReadRaftState() []byte {
+	dp.mu.Lock()
+	defer dp.mu.Unlock()
+	return dp.state
 }
 
-func (r *Raft) persistToFile([]byte) {
-
+// SaveRaftState 实现 Persister 接口
+func (dp *DefaultPersister) SaveRaftState(data []byte) {
+	dp.mu.Lock()
+	defer dp.mu.Unlock()
+	dp.state = data
 }
 
-// electVote 倒计时到了，发起竞选开始拉选票
-func (r *Raft) handlerElectTimeout() {
-	r.currentTerm++
-	r.votedFor = r.id
-	persistData, err := json.Marshal(r)
-	if err != nil {
-		fmt.Println("json err ", err)
-	}
-	r.persistToFile(persistData)
-	r.raftStat = Candidate
-	logLen := len(r.log)
-	lastTerm := 0
-	if logLen > 0 {
-		lastTerm = r.log[logLen-1].term
-	}
-	req := &VoteReq{
-		term:         r.currentTerm,
-		candidateId:  r.id,
-		lastLogIndex: len(r.log),
-		lastLogTerm:  lastTerm,
-	}
-	voteNum := 1
-	// 发送rpc请求到各个节点
-	for _, id := range r.peerIds {
-		//发送请求给各个
-
-		peerNode, ok := r.peerNode[id]
-		if ok {
-			reply := peerNode.dealWithVote(req)
-			if reply.voteGranted {
-				voteNum++
-			}
-		}
-	}
-	if voteNum > len(r.peerIds) {
-		r.raftStat = Leader
-	} else {
-		//  竞选失败从新开始倒计时
-		r.electionTimer = getElectTimer()
-	}
-
+// RaftStateSize 实现 Persister 接口
+func (dp *DefaultPersister) RaftStateSize() int {
+	dp.mu.Lock()
+	defer dp.mu.Unlock()
+	return len(dp.state)
 }
 
-// 第一步判断任期，任期小于请求投票的竞选
-func (r *Raft) dealWithVote(req *VoteReq) (reply *VoteReply) {
-	reply = &VoteReply{term: r.currentTerm}
-	//    // 规则1：任期小于当前任期 → 拒绝
-	//    // 发现更高任期 → 退位为Follower
-	if req.term > r.currentTerm {
-		r.currentTerm = req.term
-		r.votedFor = -1
-		r.raftStat = Flower
+// RaftNode 节点的核心接口（先定义，后实现）
+type RaftNode interface {
+	// Start 供外部调用提交命令
+	Start(command interface{}) (index, term int, isLeader bool)
+	// GetState 获取当前状态
+	GetState() (term int, isLeader bool)
+}
+
+type Raft struct {
+	// 自身状态 1 flower 2 candidate 3 leader
+	state nodeState
+	// 自身序号
+	id int
+	// 因为并发操作所以要上锁
+	mu *sync.Mutex
+	// 其他节点 的ip
+	peer []string
+	// 应用到状态机要保持顺序
+	applyCh chan ApplyMsg
+	// 优雅的关闭标记位
+	dead int
+	// 持久化器
+	persister Persister
+	// 选举超时
+	electionTimeout     time.Duration
+	lastHeardFromLeader time.Time // 上次收到合法心跳的时间
+
+	// 需要持久化的状态
+	currentTerm int
+	// 发起选举的候选人id，如果不投票为-1 表示null
+	voteFor int
+	log     []logEntry
+	// 易失性状态 存在本地内存的
+	// 已提交至状态机的index
+	commitIndex int
+	// 已被状态机应用的index
+	lastApplied int
+	// leader专属字段 这个两个字段是用来做日志复制的时候记录应该给哪个节点发送哪一个index的日志
+	nextIndex  []int
+	matchIndex []int
+}
+
+type ApplyMsg struct {
+}
+
+func Make(id int, peers []string, persister Persister, applyCh chan ApplyMsg) (rf *Raft) {
+	rf = &Raft{
+		id:        id,
+		peer:      peers,
+		persister: persister,
+		applyCh:   applyCh,
 	}
-	//    // 规则2：检查是否已投票（每任期仅投一票）
-	if r.votedFor != -1 && r.votedFor != req.candidateId {
-		return
-	}
-	// 日志新旧检查（最后日志任期和索引）
-	lastLogIndex := len(r.log)
-	lastLogTerm := 0
-	if lastLogIndex > 0 {
-		lastLogTerm = r.log[lastLogIndex-1].term
-	}
-	if req.lastLogTerm < lastLogTerm ||
-		(req.lastLogTerm == lastLogTerm && req.lastLogIndex < lastLogIndex) {
-		return // 日志不够新 → 拒绝
-	}
-	// 通过检查 → 投票
-	r.votedFor = req.candidateId
-	reply.voteGranted = true
+	rf.mu = &sync.Mutex{}
+	// 论文图2初始化
+	rf.currentTerm = 0
+	rf.voteFor = -1
+	rf.log = []logEntry{logEntry{command: nil, term: 0}}
+	rf.commitIndex = 0
+	rf.lastApplied = 0
+
+	rf.state = nodeStatFlower
+	// 初始化选举超时（150-300ms的随机值）
+	rf.electionTimeout = time.Duration(150+rand.Intn(150)) * time.Millisecond
+	rf.lastHeardFromLeader = time.Now()
+	rf.readPersist(persister.ReadRaftState())
+
+	go rf.ticker()
+	go rf.applier()
 	return
 }
 
-func rpcRequest() {
+// 用于选举超时参加竞选
+func (rf *Raft) ticker() {
 
+}
+
+// 用于把command应用到状态机
+func (rf *Raft) applier() {
+
+}
+
+// 保存状态到持久化存储
+func (rf *Raft) persist() {
+	// 1. 将currentTerm, votedFor, log编码为字节数组
+	// 2. 调用rf.persister.SaveRaftState(data)
+}
+
+// 从持久化存储读取状态
+func (rf *Raft) readPersist(data []byte) {
+	if data == nil || len(data) < 1 {
+		return
+	}
+	// 1. 解码字节数组
+	// 2. 恢复currentTerm, votedFor, log
+}
+
+func (rf *Raft) Start() {
+
+}
+
+func (rf *Raft) GetState() (term int, isLeader bool) {
+	rf.mu.Lock()         // 加锁，确保并发安全
+	defer rf.mu.Unlock() // 函数结束时自动解锁
+
+	term = rf.currentTerm
+	isLeader = rf.state == nodeStatLeader
+
+	return term, isLeader
 }
