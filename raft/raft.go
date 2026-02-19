@@ -18,9 +18,7 @@ type nodeState int
 // RPC 消息接口
 type RPC interface {
 	// AppendEntries 复制日志或心跳
-	AppendEntries(req AppendEntriesReq) (reply AppendEntriesReply)
 	// RequestVote 发起投票
-	RequestVote(req VoteReq) (reply VoteReply)
 }
 
 type AppendEntriesReq struct {
