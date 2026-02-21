@@ -108,8 +108,11 @@ type Raft struct {
 	id int
 	// 因为并发操作所以要上锁
 	mu *sync.Mutex
-	// 其他节点 的ip
-	peer []string
+	// 节点配置
+	// 修改1: peers 改为存储其他节点的ID (int)，而不是地址(string)
+	peers []int
+	// 修改2: 增加对内存网络的引用
+	network *MemoryNetwork
 	// 应用到状态机要保持顺序
 	applyCh chan ApplyMsg
 	// 优雅的关闭标记位
@@ -138,14 +141,17 @@ type Raft struct {
 type ApplyMsg struct {
 }
 
-func Make(id int, peers []string, persister Persister, applyCh chan ApplyMsg) (rf *Raft) {
+func Make(id int, peers []int, network *MemoryNetwork, persister Persister, applyCh chan ApplyMsg) (rf *Raft) {
 	rf = &Raft{
 		id:        id,
-		peer:      peers,
+		peers:     peers,
+		network:   network, // 保存网络引用
 		persister: persister,
 		applyCh:   applyCh,
+		mu:        &sync.Mutex{},
 	}
-	rf.mu = &sync.Mutex{}
+	// 将自己注册到网络，这样别人能找到我
+	network.Register(rf)
 	// 论文图2初始化
 	rf.currentTerm = 0
 	rf.voteFor = -1
@@ -265,7 +271,8 @@ func (rf *Raft) becomeCandidate(args *VoteReq) {
 	rf.currentTerm++
 	rf.voteFor = rf.id
 	rf.lastHeardFromLeader = time.Now()
-	rf.RequestVote(args)
+	reply := &VoteReply{}
+	rf.RequestVote(args, reply)
 }
 
 // becomeLeader 成为leader
@@ -276,8 +283,8 @@ func (rf *Raft) becomeLeader() {
 	rf.lastBroadcastTime = time.Now() // 初始化心跳计时
 	// 初始化领导人状态 这个是算法原文交代的
 	lastLogIndex := len(rf.log) - 1
-	rf.nextIndex = make([]int, len(rf.peer))
-	rf.matchIndex = make([]int, len(rf.peer))
+	rf.nextIndex = make([]int, len(rf.peers))
+	rf.matchIndex = make([]int, len(rf.peers))
 
 	//导人针对每一个跟随者维护了一个 nextIndex，这表示下一个需要发送给跟随者的日志条目的索引地址。
 	//当一个领导人刚获得权力的时候，他初始化所有的 nextIndex 值为自己的最后一条日志的 index 加 1（图 7 中的 11）
@@ -308,7 +315,81 @@ func (rf *Raft) becomeLeader() {
 //
 //  5. 处理平局与超时：如果选举超时（通过 ticker 检测到依然为 Candidate 且超时），则递增任期，发起新一轮选举。
 func (rf *Raft) startElection() {
+	rf.mu.Lock()
 
+	// 1. 转换为候选人状态
+	rf.state = nodeStatCandidate
+	// 2. 增加自己的任期号
+	rf.currentTerm++
+	// 3. 给自己投票
+	rf.voteFor = rf.id
+	// 4. 重置选举计时器（给自己一个新的超时期限）
+	rf.lastHeardFromLeader = time.Now()
+	// 5. （可选）为这次选举重新随机化超时时间
+	rf.electionTimeout = time.Duration(150+rand.Intn(151)) * time.Millisecond
+
+	// 准备投票请求参数
+	lastLogIndex := len(rf.log) - 1
+	lastLogTerm := 0
+	if lastLogIndex >= 0 {
+		lastLogTerm = rf.log[lastLogIndex].term
+	}
+
+	args := &VoteReq{
+		term:         rf.currentTerm,
+		candidateId:  rf.id,
+		lastLogIndex: lastLogIndex,
+		lastLogTerm:  lastLogTerm,
+	}
+
+	// 投票计数：从自己这一票开始
+	votesReceived := 1
+	// 计算“大多数”： (节点总数 / 2) + 1
+	majorityNeeded := (len(rf.peers) / 2) + 1
+
+	rf.mu.Unlock() // 释放锁，准备并发请求
+
+	// 6. 并行地向所有其他服务器发送 RequestVote RPC
+	for _, peerId := range rf.peers {
+		if peerId == rf.id {
+			continue // 跳过自己
+		}
+
+		go func(targetId int) { // 为每个peer启动一个goroutine
+			// 通过内存网络找到目标节点
+			targetNode := rf.network.GetNode(targetId)
+			if targetNode == nil {
+				return // 节点不存在（测试中一般不会发生）
+			}
+
+			// 调用目标节点的 RequestVote 方法（模拟发送RPC）
+			reply := &VoteReply{}
+			targetNode.RequestVote(args, reply) // 这个调用是同步的，但在独立的goroutine中
+
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+
+			// 检查收到回复时，自己是否还是候选人，并且任期是否匹配
+			if rf.state != nodeStatCandidate || rf.currentTerm != args.term {
+				return // 状态已改变，忽略此回复
+			}
+
+			// 如果回复中包含更高的任期，立即转变为追随者
+			if reply.term > rf.currentTerm {
+				rf.becomeFlower(reply.term)
+				return
+			}
+
+			// 如果获得了选票
+			if reply.voteGranted {
+				votesReceived++
+				// 如果已经获得了大多数选票，并且自己还是候选人，则成为领导人
+				if votesReceived >= majorityNeeded && rf.state == nodeStatCandidate {
+					rf.becomeLeader()
+				}
+			}
+		}(peerId)
+	}
 }
 
 // RequestVote 发起投票
@@ -316,28 +397,48 @@ func (rf *Raft) startElection() {
 //  2. 任期更新：如果 args.Term > rf.currentTerm，节点必须首先 becomeFollower(args.Term)，然后继续后续判断。
 //  3. 投票承诺：如果 rf.votedFor 不为空且不等于 args.CandidateId，则拒绝投票。
 //  4. 日志新旧比较（选举限制）：这是最难也是最重要的规则。仅当候选人日志至少和自己的一样新时才能投票。比较逻辑：先比较最后一条日志的任期号 (lastLogTerm)，任期号大的更新；任期号相同时，索引 (lastLogIndex) 更大的更新。
-func (rf *Raft) RequestVote(args *VoteReq) (reply *VoteReply) {
+//
+// 注意：方法签名需要修改，reply 应该作为指针参数传入
+func (rf *Raft) RequestVote(args *VoteReq, reply *VoteReply) error {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	// 初始化回复
+	reply.term = rf.currentTerm
 	reply.voteGranted = false
+
+	// 规则 1：如果候选人的任期小于当前任期，拒绝投票
 	if args.term < rf.currentTerm {
-
-		return
+		return nil
 	}
 
+	// 如果候选人的任期大于当前任期，更新任期并转为追随者
 	if args.term > rf.currentTerm {
-		rf.becomeFlower(args.term)
+		rf.becomeFlower(args.term) // 这个方法会更新 currentTerm
+		// 成为Follower后，继续下面的检查
 	}
 
-	if rf.voteFor != -1 && rf.voteFor != args.candidateId {
-		return
+	// 规则 2：如果 votedFor 为空（-1）或者是 candidateId，并且候选人的日志至少和自己一样新，则投票
+	if rf.voteFor == -1 || rf.voteFor == args.candidateId {
+		// 判断“日志至少一样新”（规则 3）
+		lastLogIndex := len(rf.log) - 1
+		lastLogTerm := 0
+		if lastLogIndex >= 0 {
+			lastLogTerm = rf.log[lastLogIndex].term
+		}
+
+		// 比较逻辑：1. 比较最后日志的任期；2. 任期相同则比较索引
+		if args.lastLogTerm > lastLogTerm ||
+			(args.lastLogTerm == lastLogTerm && args.lastLogIndex >= lastLogIndex) {
+			// 通过所有检查，授予投票
+			rf.voteFor = args.candidateId
+			rf.lastHeardFromLeader = time.Now() // 重置选举超时计时器
+			reply.voteGranted = true
+			fmt.Printf("[Node %d] 在任期 %d 投票给节点 %d\n", rf.id, rf.currentTerm, args.candidateId)
+		}
 	}
-	if rf.IsNew(args.lastLogTerm, args.lastLogIndex) {
-		rf.voteFor = args.candidateId
-		rf.currentTerm = args.term
-		reply.voteGranted = true
-		reply.term = args.term
-		return
-	}
-	return
+
+	return nil
 }
 
 // 先比较最后一条日志的任期号 (lastLogTerm)，任期号大的更新；任期号相同时，索引 (lastLogIndex) 更大的更新。
@@ -349,4 +450,9 @@ func (rf *Raft) IsNew(lastLogTerm, lastLogIndex int) bool {
 		return true
 	}
 	return false
+}
+
+// AppendEntries 追加日志也用于同步
+func (rf *Raft) AppendEntries(req *AppendEntriesReq) (reply *AppendEntriesReply) {
+	return
 }
