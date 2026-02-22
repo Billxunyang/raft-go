@@ -31,7 +31,11 @@ func (s *gRPCServer) RequestVote(ctx context.Context, args *pb.RequestVoteArgs) 
 	}
 
 	// 调用 Raft 节点的处理逻辑
-	reply := s.raft.RequestVote(voteArgs)
+	reply := &VoteReply{}
+	err := s.raft.RequestVote(voteArgs, reply)
+	if err != nil {
+		return nil, err
+	}
 
 	return &pb.RequestVoteReply{
 		Term:        int32(reply.term),

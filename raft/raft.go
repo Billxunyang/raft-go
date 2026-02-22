@@ -3,6 +3,7 @@ package raft
 import (
 	"fmt"
 	"math/rand"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -139,6 +140,9 @@ type Raft struct {
 }
 
 type ApplyMsg struct {
+	CommandValid bool        // true 表示此消息包含一个应被状态机执行的合法命令
+	Command      interface{} // 需要应用到状态机的命令（客户端提交的原始命令）
+	CommandIndex int         // 命令在日志中的索引位置（从1开始）
 }
 
 func Make(id int, peers []int, network *MemoryNetwork, persister Persister, applyCh chan ApplyMsg) (rf *Raft) {
@@ -211,11 +215,6 @@ func (rf *Raft) broadcastHeartbeat() {
 
 }
 
-// 用于把command应用到状态机
-func (rf *Raft) applier() {
-
-}
-
 // 保存状态到持久化存储
 func (rf *Raft) persist() {
 	// 1. 将currentTerm, votedFor, log编码为字节数组
@@ -229,10 +228,6 @@ func (rf *Raft) readPersist(data []byte) {
 	}
 	// 1. 解码字节数组
 	// 2. 恢复currentTerm, votedFor, log
-}
-
-func (rf *Raft) Start() {
-
 }
 
 func (rf *Raft) GetState() (term int, isLeader bool) {
@@ -452,7 +447,291 @@ func (rf *Raft) IsNew(lastLogTerm, lastLogIndex int) bool {
 	return false
 }
 
-// AppendEntries 追加日志也用于同步
-func (rf *Raft) AppendEntries(req *AppendEntriesReq) (reply *AppendEntriesReply) {
-	return
+// 获取最后日志索引
+func (rf *Raft) getLastLogIndex() int {
+	return len(rf.log) - 1
+}
+
+// 获取最后日志任期
+func (rf *Raft) getLastLogTerm() int {
+	idx := rf.getLastLogIndex()
+	if idx >= 0 {
+		return rf.log[idx].term
+	}
+	return 0
+}
+
+// 获取指定索引的日志条目
+func (rf *Raft) getLogEntry(index int) (logEntry, bool) {
+	if index < 0 || index >= len(rf.log) {
+		return logEntry{}, false
+	}
+	return rf.log[index], true
+}
+
+// Start 客户端提交命令的入口
+func (rf *Raft) Start(command interface{}) (index, term int, isLeader bool) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	isLeader = (rf.state == nodeStatLeader)
+	if !isLeader {
+		return -1, -1, false
+	}
+
+	// 创建新日志条目
+	newEntry := logEntry{
+		command: command,
+		term:    rf.currentTerm,
+	}
+
+	// 追加到本地日志
+	rf.log = append(rf.log, newEntry)
+	index = len(rf.log) - 1
+	term = rf.currentTerm
+
+	fmt.Printf("[Node %d] Leader接收到命令，日志索引: %d, 任期: %d\n",
+		rf.id, index, term)
+
+	// 立即开始复制到其他节点
+	rf.broadcastAppendEntries()
+
+	return index, term, true
+}
+
+func (rf *Raft) AppendEntries(args *AppendEntriesReq, reply *AppendEntriesReply) error {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	// 1. 任期检查
+	if args.term < rf.currentTerm {
+		reply.term = rf.currentTerm
+		reply.success = false
+		return nil
+	}
+
+	// 重置选举计时器
+	rf.lastHeardFromLeader = time.Now()
+
+	// 2. 如果发现更高任期，转为Follower
+	if args.term > rf.currentTerm {
+		rf.becomeFlower(args.term)
+	}
+
+	// 3. 如果是心跳（无日志条目），直接返回成功
+	if len(args.entrirs) == 0 {
+		reply.term = rf.currentTerm
+		reply.success = true
+
+		// 更新commitIndex（如果leader的commitIndex更高）
+		if args.LeaderCommit > rf.commitIndex {
+			rf.commitIndex = min(args.LeaderCommit, len(rf.log)-1)
+		}
+		return nil
+	}
+
+	// 4. 日志一致性检查
+	// 检查prevLogIndex处的日志是否匹配
+	if args.preLogIndex >= len(rf.log) {
+		// 本地日志太短
+		reply.term = rf.currentTerm
+		reply.success = false
+		return nil
+	}
+
+	if args.preLogIndex >= 0 && rf.log[args.preLogIndex].term != args.preLogTerm {
+		// 日志任期不匹配，删除冲突条目及之后的所有条目
+		rf.log = rf.log[:args.preLogIndex]
+		reply.term = rf.currentTerm
+		reply.success = false
+		return nil
+	}
+
+	// 5. 追加新条目
+	// 找到第一个不匹配的条目位置
+	i := 0
+	for ; i < len(args.entrirs); i++ {
+		logIndex := args.preLogIndex + 1 + i
+		if logIndex >= len(rf.log) {
+			break
+		}
+		if rf.log[logIndex].term != args.entrirs[i].term {
+			// 删除冲突条目及之后的所有条目
+			rf.log = rf.log[:logIndex]
+			break
+		}
+	}
+
+	// 追加剩余的新条目
+	if i < len(args.entrirs) {
+		rf.log = append(rf.log, args.entrirs[i:]...)
+	}
+
+	// 6. 更新commitIndex
+	if args.LeaderCommit > rf.commitIndex {
+		rf.commitIndex = min(args.LeaderCommit, len(rf.log)-1)
+	}
+
+	reply.term = rf.currentTerm
+	reply.success = true
+
+	fmt.Printf("[Node %d] 追加了 %d 条日志，当前日志长度: %d\n",
+		rf.id, len(args.entrirs), len(rf.log))
+
+	return nil
+}
+
+func (rf *Raft) broadcastAppendEntries() {
+	rf.mu.Lock()
+	if rf.state != nodeStatLeader {
+		rf.mu.Unlock()
+		return
+	}
+
+	// 记录当前任期，用于检查任期是否变化
+	currentTerm := rf.currentTerm
+
+	// 为每个peer准备要发送的日志条目
+	for peerIdx, peerId := range rf.peers {
+		if peerId == rf.id {
+			continue
+		}
+
+		go func(targetId int, idx int) {
+			rf.mu.Lock()
+
+			// 再次检查状态
+			if rf.state != nodeStatLeader || rf.currentTerm != currentTerm {
+				rf.mu.Unlock()
+				return
+			}
+
+			// 计算要发送的日志条目
+			nextIdx := rf.nextIndex[idx]
+			prevLogIndex := nextIdx - 1
+			prevLogTerm := 0
+			if prevLogIndex >= 0 && prevLogIndex < len(rf.log) {
+				prevLogTerm = rf.log[prevLogIndex].term
+			}
+
+			// 准备要发送的条目
+			var entries []logEntry
+			if nextIdx <= len(rf.log)-1 {
+				entries = rf.log[nextIdx:]
+			}
+
+			args := &AppendEntriesReq{
+				term:         rf.currentTerm,
+				leaderId:     rf.id,
+				preLogIndex:  prevLogIndex,
+				preLogTerm:   prevLogTerm,
+				entrirs:      entries,
+				LeaderCommit: rf.commitIndex,
+			}
+
+			rf.mu.Unlock()
+
+			// 发送RPC
+			targetNode := rf.network.GetNode(targetId)
+			if targetNode == nil {
+				return
+			}
+
+			reply := &AppendEntriesReply{}
+			targetNode.AppendEntries(args, reply)
+
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+
+			// 处理回复
+			if reply.term > rf.currentTerm {
+				rf.becomeFlower(reply.term)
+				return
+			}
+
+			if rf.state != nodeStatLeader || rf.currentTerm != currentTerm {
+				return
+			}
+
+			if reply.success {
+				// 更新nextIndex和matchIndex
+				rf.nextIndex[idx] = nextIdx + len(entries)
+				rf.matchIndex[idx] = rf.nextIndex[idx] - 1
+
+				// 检查是否有新的日志可以被提交
+				rf.updateCommitIndex()
+			} else {
+				// 日志不一致，递减nextIndex重试
+				rf.nextIndex[idx] = max(1, rf.nextIndex[idx]-1)
+			}
+		}(peerId, peerIdx)
+	}
+
+	rf.mu.Unlock()
+}
+
+func (rf *Raft) updateCommitIndex() {
+	// 只有Leader才能更新commitIndex
+	if rf.state != nodeStatLeader {
+		return
+	}
+
+	// 复制matchIndex用于排序
+	matchIndexes := make([]int, len(rf.peers))
+	for i := range rf.peers {
+		if rf.peers[i] == rf.id {
+			matchIndexes[i] = len(rf.log) - 1 // Leader自己的日志索引
+		} else {
+			matchIndexes[i] = rf.matchIndex[i]
+		}
+	}
+
+	// 排序找到中位数
+	sort.Ints(matchIndexes)
+	N := matchIndexes[len(matchIndexes)/2]
+
+	// 如果 N > commitIndex 并且 log[N].term == currentTerm，则提交
+	if N > rf.commitIndex {
+		if rf.log[N].term == rf.currentTerm {
+			rf.commitIndex = N
+			fmt.Printf("[Node %d] 更新commitIndex为 %d\n", rf.id, rf.commitIndex)
+		}
+	}
+}
+func (rf *Raft) applier() {
+	for !rf.killed() {
+		time.Sleep(10 * time.Millisecond)
+
+		rf.mu.Lock()
+
+		// 检查是否有新的已提交日志需要应用
+		var entriesToApply []ApplyMsg
+		for rf.lastApplied < rf.commitIndex {
+			rf.lastApplied++
+			entry := rf.log[rf.lastApplied]
+
+			applyMsg := ApplyMsg{
+				CommandValid: true,
+				Command:      entry.command,
+				CommandIndex: rf.lastApplied,
+			}
+			entriesToApply = append(entriesToApply, applyMsg)
+
+			fmt.Printf("[Node %d] 应用日志[%d]: %v\n",
+				rf.id, rf.lastApplied, entry.command)
+		}
+
+		rf.mu.Unlock()
+
+		// 在锁外发送到applyCh，避免阻塞
+		for _, msg := range entriesToApply {
+			select {
+			case rf.applyCh <- msg:
+				// 成功发送
+			default:
+				// 通道已满，等待下次循环
+				fmt.Printf("[Node %d] 警告: applyCh已满\n", rf.id)
+			}
+		}
+	}
 }
