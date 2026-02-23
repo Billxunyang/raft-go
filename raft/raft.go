@@ -1,6 +1,8 @@
 package raft
 
 import (
+	"bytes"
+	"encoding/gob"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -212,22 +214,122 @@ func (rf *Raft) ticker() {
 
 // broadcastHeartbeat 发送心跳
 func (rf *Raft) broadcastHeartbeat() {
-
-}
-
-// 保存状态到持久化存储
-func (rf *Raft) persist() {
-	// 1. 将currentTerm, votedFor, log编码为字节数组
-	// 2. 调用rf.persister.SaveRaftState(data)
-}
-
-// 从持久化存储读取状态
-func (rf *Raft) readPersist(data []byte) {
-	if data == nil || len(data) < 1 {
+	// 心跳就是没有日志条目的 AppendEntries
+	rf.mu.Lock()
+	if rf.state != nodeStatLeader {
+		rf.mu.Unlock()
 		return
 	}
-	// 1. 解码字节数组
-	// 2. 恢复currentTerm, votedFor, log
+
+	args := &AppendEntriesReq{
+		term:         rf.currentTerm,
+		leaderId:     rf.id,
+		preLogIndex:  rf.getLastLogIndex(),
+		preLogTerm:   rf.getLastLogTerm(),
+		entrirs:      []logEntry{},
+		LeaderCommit: rf.commitIndex,
+	}
+	rf.mu.Unlock()
+
+	for _, peerId := range rf.peers {
+		if peerId == rf.id {
+			continue
+		}
+		go func(id int) {
+			targetNode := rf.network.GetNode(id)
+			if targetNode != nil {
+				reply := &AppendEntriesReply{}
+				targetNode.AppendEntries(args, reply)
+
+				// 处理回复中的更高任期
+				rf.mu.Lock()
+				defer rf.mu.Unlock()
+				if reply.term > rf.currentTerm {
+					rf.becomeFlower(reply.term)
+				}
+			}
+		}(peerId)
+	}
+}
+
+// persist 将需要持久化的状态保存到持久化存储
+func (rf *Raft) persist() {
+	// 创建缓冲区
+	w := new(bytes.Buffer)
+	e := gob.NewEncoder(w)
+
+	// 编码需要持久化的状态
+	err := e.Encode(rf.currentTerm)
+	if err != nil {
+		fmt.Printf("[Node %d] 持久化 currentTerm 失败: %v\n", rf.id, err)
+		return
+	}
+
+	err = e.Encode(rf.voteFor)
+	if err != nil {
+		fmt.Printf("[Node %d] 持久化 voteFor 失败: %v\n", rf.id, err)
+		return
+	}
+
+	err = e.Encode(rf.log)
+	if err != nil {
+		fmt.Printf("[Node %d] 持久化 log 失败: %v\n", rf.id, err)
+		return
+	}
+
+	data := w.Bytes()
+	rf.persister.SaveRaftState(data)
+
+	fmt.Printf("[Node %d] 持久化完成: term=%d, votedFor=%d, logLen=%d\n",
+		rf.id, rf.currentTerm, rf.voteFor, len(rf.log))
+}
+
+// readPersist 从持久化存储恢复状态
+func (rf *Raft) readPersist(data []byte) {
+	if data == nil || len(data) < 1 {
+		// 没有持久化数据，使用默认值
+		fmt.Printf("[Node %d] 无持久化数据，使用默认值\n", rf.id)
+		return
+	}
+
+	r := bytes.NewBuffer(data)
+	d := gob.NewDecoder(r)
+
+	// 恢复状态
+	var currentTerm, voteFor int
+	var log []logEntry
+
+	err := d.Decode(&currentTerm)
+	if err != nil {
+		fmt.Printf("[Node %d] 恢复 currentTerm 失败: %v\n", rf.id, err)
+		return
+	}
+
+	err = d.Decode(&voteFor)
+	if err != nil {
+		fmt.Printf("[Node %d] 恢复 voteFor 失败: %v\n", rf.id, err)
+		return
+	}
+
+	err = d.Decode(&log)
+	if err != nil {
+		fmt.Printf("[Node %d] 恢复 log 失败: %v\n", rf.id, err)
+		return
+	}
+
+	// 验证恢复的数据
+	if len(log) == 0 {
+		fmt.Printf("[Node %d] 警告：恢复的日志为空，使用默认日志\n", rf.id)
+		log = []logEntry{{command: nil, term: 0}}
+	}
+
+	// 更新状态
+	rf.currentTerm = currentTerm
+	rf.voteFor = voteFor
+	rf.log = log
+
+	fmt.Printf("[Node %d] 状态恢复完成: term=%d, votedFor=%d, logLen=%d\n",
+		rf.id, rf.currentTerm, rf.voteFor, len(rf.log))
 }
 
 func (rf *Raft) GetState() (term int, isLeader bool) {
@@ -256,6 +358,8 @@ func (rf *Raft) becomeFlower(term int) {
 	rf.voteFor = -1
 	rf.lastHeardFromLeader = time.Now()
 	fmt.Printf("[Node %d] 成为跟随者，任期 %d\n", rf.id, term)
+	// 持久化状态变化
+	rf.persist()
 }
 
 // becomeCandidate 成为Candidate
@@ -268,6 +372,7 @@ func (rf *Raft) becomeCandidate(args *VoteReq) {
 	rf.lastHeardFromLeader = time.Now()
 	reply := &VoteReply{}
 	rf.RequestVote(args, reply)
+
 }
 
 // becomeLeader 成为leader
@@ -322,6 +427,9 @@ func (rf *Raft) startElection() {
 	rf.lastHeardFromLeader = time.Now()
 	// 5. （可选）为这次选举重新随机化超时时间
 	rf.electionTimeout = time.Duration(150+rand.Intn(151)) * time.Millisecond
+	// 持久化任期和投票
+	rf.persist()
+	fmt.Printf("[Node %d] 成为 Candidate，开始第 %d 任期的选举", rf.id, rf.currentTerm)
 
 	// 准备投票请求参数
 	lastLogIndex := len(rf.log) - 1
@@ -429,6 +537,8 @@ func (rf *Raft) RequestVote(args *VoteReq, reply *VoteReply) error {
 			rf.voteFor = args.candidateId
 			rf.lastHeardFromLeader = time.Now() // 重置选举超时计时器
 			reply.voteGranted = true
+			// 持久化投票
+			rf.persist()
 			fmt.Printf("[Node %d] 在任期 %d 投票给节点 %d\n", rf.id, rf.currentTerm, args.candidateId)
 		}
 	}
@@ -437,11 +547,14 @@ func (rf *Raft) RequestVote(args *VoteReq, reply *VoteReply) error {
 }
 
 // 先比较最后一条日志的任期号 (lastLogTerm)，任期号大的更新；任期号相同时，索引 (lastLogIndex) 更大的更新。
-func (rf *Raft) IsNew(lastLogTerm, lastLogIndex int) bool {
-	if lastLogTerm > rf.currentTerm {
+func (rf *Raft) IsNew(candidateLastLogTerm, candidateLastLogIndex int) bool {
+	myLastLogTerm := rf.getLastLogTerm()
+	myLastLogIndex := rf.getLastLogIndex()
+
+	if candidateLastLogTerm > myLastLogTerm {
 		return true
 	}
-	if lastLogTerm == rf.currentTerm && lastLogIndex > lastLogIndex {
+	if candidateLastLogTerm == myLastLogTerm && candidateLastLogIndex >= myLastLogIndex {
 		return true
 	}
 	return false
@@ -490,6 +603,8 @@ func (rf *Raft) Start(command interface{}) (index, term int, isLeader bool) {
 	index = len(rf.log) - 1
 	term = rf.currentTerm
 
+	// 持久化新日志
+	rf.persist()
 	fmt.Printf("[Node %d] Leader接收到命令，日志索引: %d, 任期: %d\n",
 		rf.id, index, term)
 
@@ -565,6 +680,8 @@ func (rf *Raft) AppendEntries(args *AppendEntriesReq, reply *AppendEntriesReply)
 	// 追加剩余的新条目
 	if i < len(args.entrirs) {
 		rf.log = append(rf.log, args.entrirs[i:]...)
+		// 持久化日志变化
+		rf.persist()
 	}
 
 	// 6. 更新commitIndex
@@ -734,4 +851,19 @@ func (rf *Raft) applier() {
 			}
 		}
 	}
+}
+
+// 辅助函数
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
